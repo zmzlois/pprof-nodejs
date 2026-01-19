@@ -186,3 +186,458 @@ every ACF change. The cost of this (basically, going into a native call from
 JavaScript) are still well offset by not having to use async hooks and do work
 on every async context change. We could arguably simplify the code by removing
 those small optimizations.
+
+## Implementation 
+
+### Implementation Location
+
+The design is implemented in [`bindings/profilers/wall.cc`](/bindings/profilers/wall.cc) and [`bindings/profilers/wall.hh`](/bindings/profilers/wall.hh).
+
+### Code Implementation
+
+The steps from the documentation map to code as follows:
+
+#### Step 1: Retrieve the ACF from CPED
+
+`wall.cc` Lines 1298-1302:
+
+```cpp
+auto cped = isolate->GetContinuationPreservedEmbedderData();
+// No Node AsyncContextFrame in this continuation yet
+if (!cped->IsObject()) return;
+auto cpedObj = cped.As<Object>();
+```
+
+#### Step 2: Create a new object (the proxy) with one internal field
+
+`wall.cc` Lines 1310-1312:
+
+```cpp
+// Create a new CPED object with an internal field for the context pointer
+auto proxyObj =
+    cpedProxyTemplate_.Get(isolate)->NewInstance(v8Ctx).ToLocalChecked();
+```
+
+The template is created during initialization (`wall.cc` Lines 797-803):
+
+```cpp
+if (useCPED_) {
+  // Used to create CPED proxy objects that will have one internal field to
+  // store the sample context pointer.
+  auto cpedObjTpl = ObjectTemplate::New(isolate);
+  cpedObjTpl->SetInternalFieldCount(1);
+  cpedProxyTemplate_.Reset(isolate, cpedObjTpl);
+```
+
+#### Step 3: Set the ACF as a special property in the proxy
+
+`wall.cc` Line 1316:
+
+```cpp
+proxyObj->Set(v8Ctx, cpedProxySymbol_.Get(isolate), cpedObj).Check();
+```
+
+The symbol is created during initialization (`wall.cc` Lines 804-810):
+
+```cpp
+// Symbol used for the property name that stores the proxied object in the
+// CPED proxy object.
+Local<Symbol> cpedProxySymbol =
+    Symbol::New(isolate,
+                String::NewFromUtf8Literal(
+                    isolate, "WallProfiler::CPEDProxy::ProxiedObject"));
+cpedProxySymbol_.Reset(isolate, cpedProxySymbol);
+```
+
+#### Step 4: Set the prototype of the proxy to our prototype
+
+`wall.cc` Lines 1313-1315:
+
+```cpp
+// Set up the proxy object to hold the proxied object and have the prototype
+// that proxies AsyncContextFrame methods and properties
+proxyObj->SetPrototype(v8Ctx, proxyProto).Check();
+```
+
+The prototype is created and configured during initialization (`wall.cc` Lines 811-818):
+
+```cpp
+// Prototype for the CPED proxy object that will have methods and property
+// getters that invoke the corresponding methods and properties on the
+// proxied object. The set of methods & properties is chosen with the
+// assumption that the proxied object is a Node.js AsyncContextFrame.
+Local<Object> cpedProxyProto = Object::New(isolate);
+cpedProxyProto_.Reset(isolate, cpedProxyProto);
+SetupCpedProxyProtoMethods(isolate, cpedProxyProto, cpedProxySymbol);
+```
+
+The `SetupCpedProxyProtoMethods` function sets up all the forwarding methods (`wall.cc` Lines 700-744):
+
+```cpp
+// Sets up all the proxy methods and properties for the CPED proxy prototype
+void SetupCpedProxyProtoMethods(Isolate* isolate,
+                                Local<Object> cpedProxyProto,
+                                Local<Symbol> cpedProxySymbol) {
+  auto context = isolate->GetCurrentContext();
+
+  auto addProxyProtoMethod = [&](Local<Name> methodName) {
+    auto data = Array::New(isolate, 2);
+    data->Set(context, Number::New(isolate, 0), cpedProxySymbol).Check();
+    data->Set(context, Number::New(isolate, 1), methodName).Check();
+    cpedProxyProto
+        ->Set(context,
+              methodName,
+              Function::New(context, &CpedProxyMethodCallback, data)
+                  .ToLocalChecked())
+        .Check();
+  };
+
+  // Map methods + AsyncContextFrame.disable method
+  static constexpr const char* methodNames[] = {
+      "clear", "delete", "entries", "forEach", "get",
+      "has",   "keys",   "set",     "values",  "disable"};
+
+  for (const char* methodName : methodNames) {
+    addProxyProtoMethod(
+        String::NewFromUtf8(isolate, methodName).ToLocalChecked());
+  }
+
+  addProxyProtoMethod(Symbol::GetIterator(isolate));
+
+  // Map.size property
+  cpedProxyProto
+      ->SetNativeDataProperty(context,
+                              String::NewFromUtf8Literal(isolate, "size"),
+                              &CpedProxyPropertyGetterCallback,
+                              nullptr,
+                              cpedProxySymbol)
+      .Check();
+}
+```
+
+The callback functions forward calls to the proxied ACF (`wall.cc` Lines 635-684):
+
+```cpp
+void CpedProxyMethodCallback(const FunctionCallbackInfo<Value>& info) {
+  auto isolate = info.GetIsolate();
+  auto context = isolate->GetCurrentContext();
+  auto cpedProxy = info.This();
+
+  auto data = info.Data().As<Array>();
+  auto symbol = data->Get(context, 0).ToLocalChecked().As<Symbol>();
+  auto propertyName = data->Get(context, 1).ToLocalChecked();
+  auto proxied = cpedProxy->Get(context, symbol).ToLocalChecked();
+
+  Local<Function> method;
+  if (propertyName->IsFunction()) {
+    // It was already cached as a method, so we can use it directly
+    method = propertyName.As<Function>();
+  } else {
+    method = proxied.As<Object>()
+                 ->Get(context, propertyName)
+                 .ToLocalChecked()
+                 .As<Function>();
+    // replace the property name with the method once resolved so later
+    // invocations are faster
+    data->Set(context, 1, method).Check();
+  }
+
+  MaybeLocal<Value> retval;
+  auto arglen = info.Length();
+  switch (arglen) {
+    case 0:
+      retval = method->Call(context, proxied, 0, nullptr);
+      break;
+    case 1: {
+      auto arg = info[0];
+      retval = method->Call(context, proxied, 1, &arg);
+      break;
+    }
+    case 2: {
+      Local<Value> args[] = {info[0], info[1]};
+      retval = method->Call(context, proxied, 2, args);
+      break;
+    }
+    default: {
+      // No Map methods take more than 2 arguments, so this path should never
+      // get invoked. We still implement it for completeness sake.
+      auto args = new Local<Value>[arglen];
+      for (int i = 0; i < arglen; ++i) {
+        args[i] = info[i];
+      }
+      retval = method->Call(context, proxied, arglen, args);
+      delete[] args;
+    }
+  }
+  info.GetReturnValue().Set(retval.ToLocalChecked());
+}
+```
+
+#### Step 5: Store our sample context in the internal field of the proxy
+
+`wall.cc` Lines 1317-1326:
+
+```cpp
+// Set up the context pointer in the internal field
+if (!deadContextPtrs_.empty()) {
+  contextPtr = deadContextPtrs_.back();
+  deadContextPtrs_.pop_back();
+} else {
+  contextPtr = new PersistentContextPtr(this);
+}
+liveContextPtrs_.insert(contextPtr);
+contextPtr->RegisterForGC(isolate, cpedObj);
+proxyObj->SetAlignedPointerInInternalField(0, contextPtr);
+```
+
+#### Step 6: Set the proxy object as the CPED
+
+`wall.cc` Lines 1327-1328:
+
+```cpp
+// Set the proxy object as the continuation preserved embedder data
+isolate->SetContinuationPreservedEmbedderData(proxyObj);
+```
+
+### Complete Flow
+
+The complete implementation in `SetContext` (`wall.cc` Lines 1306-1333):
+
+```cpp
+if (!proxyProto->StrictEquals(cpedObj->GetPrototype())) {
+  auto v8Ctx = isolate->GetCurrentContext();
+  // This should always be called from a V8 context, but check just in case.
+  if (v8Ctx.IsEmpty()) return;
+
+  // Create a new CPED object with an internal field for the context pointer
+  auto proxyObj =
+      cpedProxyTemplate_.Get(isolate)->NewInstance(v8Ctx).ToLocalChecked();
+
+  // Set up the proxy object to hold the proxied object and have the prototype
+  // that proxies AsyncContextFrame methods and properties
+  proxyObj->SetPrototype(v8Ctx, proxyProto).Check();
+  proxyObj->Set(v8Ctx, cpedProxySymbol_.Get(isolate), cpedObj).Check();
+
+  // Set up the context pointer in the internal field
+  if (!deadContextPtrs_.empty()) {
+    contextPtr = deadContextPtrs_.back();
+    deadContextPtrs_.pop_back();
+  } else {
+    contextPtr = new PersistentContextPtr(this);
+  }
+  liveContextPtrs_.insert(contextPtr);
+  contextPtr->RegisterForGC(isolate, cpedObj);
+  proxyObj->SetAlignedPointerInInternalField(0, contextPtr);
+
+  // Set the proxy object as the continuation preserved embedder data
+  isolate->SetContinuationPreservedEmbedderData(proxyObj);
+} else {
+  contextPtr = static_cast<PersistentContextPtr*>(
+      cpedObj->GetAlignedPointerFromInternalField(0));
+}
+contextPtr->Set(isolate, value);
+```
+
+This matches the design: it creates a proxy object with an internal field, stores the original ACF as a property, sets up a prototype that forwards Map methods, stores the sample context pointer in the internal field, and replaces the CPED with the proxy.
+
+---
+
+## Safety Mechanisms Implementation
+
+### Implementation Location
+
+The safety mechanisms are implemented in `bindings/profilers/wall.cc` and `bindings/profilers/wall.hh`.
+### 1. Atomic Boolean Guard with Signal Fencing
+
+#### The SignalGuard RAII Class
+
+`wall.cc` Lines 84-96:
+
+```cpp
+class SignalGuard {
+  std::atomic<bool>& guard_;
+
+  inline void store(bool value) {
+    std::atomic_signal_fence(std::memory_order_release);
+    guard_.store(value, std::memory_order_relaxed);
+  }
+
+ public:
+  inline SignalGuard(std::atomic<bool>& guard) : guard_(guard) { store(true); }
+  inline ~SignalGuard() { store(false); }
+};
+```
+
+#### Using SignalGuard in SetContext
+
+The guard is used when setting the context to prevent the signal handler from reading during writes (`wall.cc` Line 1304):
+
+```cpp
+SignalGuard m(setInProgress_);
+```
+
+#### Checking the Guard in Signal Handler
+
+The signal handler checks this flag before reading (`wall.cc` Lines 1339-1346):
+
+```cpp
+ContextPtr WallProfiler::GetContextPtrSignalSafe(Isolate* isolate) {
+  auto isSetInProgress = setInProgress_.load(std::memory_order_relaxed);
+  std::atomic_signal_fence(std::memory_order_acquire);
+  if (isSetInProgress) {
+    // New sample context is being set. Safe behavior is to not try attempt
+    // Object::Get on it and just return empty right now.
+    return ContextPtr();
+  }
+```
+
+The atomic boolean is declared in the header (`wall.hh` Line 70):
+
+```cpp
+std::atomic<bool> setInProgress_ = false;
+```
+
+### 2. GC Prologue and Epilogue Callbacks
+
+#### Registering the Callbacks
+
+The callbacks are registered during initialization (`wall.cc` Lines 792-795):
+
+```cpp
+if (collectAsyncId_ || useCPED_) {
+  isolate->AddGCPrologueCallback(&GCPrologueCallback, this);
+  isolate->AddGCEpilogueCallback(&GCEpilogueCallback, this);
+}
+```
+
+#### Callback Wrapper Functions
+
+`wall.cc` Lines 616-628:
+
+```cpp
+void GCPrologueCallback(Isolate* isolate,
+                        GCType type,
+                        GCCallbackFlags flags,
+                        void* data) {
+  static_cast<WallProfiler*>(data)->OnGCStart(isolate);
+}
+
+void GCEpilogueCallback(Isolate* isolate,
+                        GCType type,
+                        GCCallbackFlags flags,
+                        void* data) {
+  static_cast<WallProfiler*>(data)->OnGCEnd();
+}
+```
+
+#### OnGCStart - Grabbing Context Before GC
+
+This captures the current sample context from CPED before GC starts and stores it in a profiler instance field (`wall.cc` Lines 1490-1503):
+
+```cpp
+void WallProfiler::OnGCStart(v8::Isolate* isolate) {
+  auto curCount = gcCount.load(std::memory_order_relaxed);
+  std::atomic_signal_fence(std::memory_order_acquire);
+  if (curCount == 0) {
+    if (collectAsyncId_) {
+      gcAsyncId = GetAsyncIdNoGC(isolate);
+    }
+    if (useCPED_) {
+      gcContext_ = GetContextPtrSignalSafe(isolate);
+    }
+  }
+  std::atomic_signal_fence(std::memory_order_release);
+  gcCount.store(curCount + 1, std::memory_order_relaxed);
+}
+```
+
+#### OnGCEnd - Cleaning Up After GC
+
+`wall.cc` Lines 1505-1512:
+
+```cpp
+void WallProfiler::OnGCEnd() {
+  auto oldCount = gcCount.fetch_sub(1, std::memory_order_relaxed);
+  if (oldCount == 1 && useCPED_) {
+    // Not strictly necessary, as we'll reset it to something else on next GC,
+    // but why retain it longer than needed?
+    gcContext_.reset();
+  }
+}
+```
+
+### 3. Signal Handler Checking GC State
+
+The signal handler checks if GC is in progress and uses the cached context (`wall.cc` Lines 1348-1354):
+
+```cpp
+if (useCPED_) {
+  auto curGcCount = gcCount.load(std::memory_order_relaxed);
+  std::atomic_signal_fence(std::memory_order_acquire);
+  if (curGcCount > 0) {
+    return gcContext_;
+  }
+}
+```
+
+#### Complete GetContextPtrSignalSafe Flow
+
+`wall.cc` Lines 1339-1357:
+
+```cpp
+ContextPtr WallProfiler::GetContextPtrSignalSafe(Isolate* isolate) {
+  auto isSetInProgress = setInProgress_.load(std::memory_order_relaxed);
+  std::atomic_signal_fence(std::memory_order_acquire);
+  if (isSetInProgress) {
+    // New sample context is being set. Safe behavior is to not try attempt
+    // Object::Get on it and just return empty right now.
+    return ContextPtr();
+  }
+
+  if (useCPED_) {
+    auto curGcCount = gcCount.load(std::memory_order_relaxed);
+    std::atomic_signal_fence(std::memory_order_acquire);
+    if (curGcCount > 0) {
+      return gcContext_;
+    }
+  }
+
+  return GetContextPtr(isolate);
+}
+```
+
+### 4. Using in Signal Handler
+
+The signal handler calls `PushContext`, which uses `GetContextPtrSignalSafe` (`wall.cc` Lines 1514-1532):
+
+```cpp
+void WallProfiler::PushContext(int64_t time_from,
+                               int64_t time_to,
+                               int64_t cpu_time,
+                               Isolate* isolate) {
+  // Be careful this is called in a signal handler context therefore all
+  // operations must be async signal safe (in particular no allocations).
+  // Our ring buffer avoids allocations.
+  if (contexts_.size() < contexts_.capacity()) {
+    contexts_.push_back({GetContextPtrSignalSafe(isolate),
+                         time_from,
+                         time_to,
+                         cpu_time,
+                         GetAsyncId(isolate)});
+    std::atomic_fetch_add_explicit(
+        reinterpret_cast<std::atomic<uint32_t>*>(&fields_[kSampleCount]),
+        1U,
+        std::memory_order_relaxed);
+  }
+}
+```
+
+### Summary
+
+- **Atomic boolean guard**: `setInProgress_` with `SignalGuard` (RAII) prevents reads during writes.
+- **Signal fencing**: `std::atomic_signal_fence` ensures memory visibility between threads and signal handlers.
+- **GC callbacks**: Registered with `AddGCPrologueCallback` and `AddGCEpilogueCallback`.
+- **GC context caching**: `OnGCStart` captures the context before GC; the signal handler uses `gcContext_` when `gcCount > 0`.
+- **GC count tracking**: `gcCount` tracks nested GCs; the signal handler checks it before accessing CPED.
+
+These mechanisms ensure the signal handler can safely read the sample context without causing race conditions or accessing data during unsafe states.
